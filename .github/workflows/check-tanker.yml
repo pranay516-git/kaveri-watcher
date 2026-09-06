@@ -1,0 +1,32 @@
+name: Check Kaveri on Wheels tanker availability
+
+on:
+  schedule:
+    # Runs every 5 minutes. GitHub may delay scheduled runs slightly at
+    # busy times, but this is fine for this use case.
+    - cron: "*/5 * * * *"
+  workflow_dispatch: {}  # lets you trigger a manual run from the Actions tab
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run checker
+        env:
+          PHONE_NUMBER: ${{ secrets.PHONE_NUMBER }}
+          AUTH_TOKEN: ${{ secrets.AUTH_TOKEN }}
+          COOKIE: ${{ secrets.COOKIE }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python checker.py
