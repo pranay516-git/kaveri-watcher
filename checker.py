@@ -1,24 +1,27 @@
 """
-Kaveri on Wheels tanker-availability watcher, with automated re-login.
+Kaveri on Wheels tanker-availability watcher, with user-controlled re-login.
 
 Normal run: checks the available-capacities API. If tankers are available,
 sends a Telegram alert.
 
-If the login token has expired: automatically triggers a fresh login
-(which sends a real OTP to the user's phone), asks the user for that OTP
-via Telegram, and once they reply, verifies it and writes the new access
-token straight into this repo's GitHub Actions secret -- no laptop or
-DevTools needed at any point.
+If the login token has expired: the script does NOT auto-retry anything.
+It sends one Telegram message saying the session expired and waits. The
+user replies with the word "login" whenever it's convenient for them --
+only then does the script trigger a fresh OTP. The user then replies with
+the OTP digits, and the script verifies it, saves the new token, and
+immediately reports the current booking status. If the OTP fails, the
+script says so and goes back to waiting for another "login" command --
+it never fires a new OTP by itself.
 
-State (whether we're mid-relogin, and which Telegram messages we've
-already processed) is kept in state.json, committed back to the repo
-between runs.
+State (what stage we're in, and which Telegram messages we've already
+processed) is kept in state.json, committed back to the repo between runs.
 """
 
 import json
 import os
 import subprocess
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timezone, timedelta
 
 import requests
 import urllib3
@@ -41,7 +44,14 @@ GH_PAT = os.environ["GH_PAT"]
 GITHUB_REPOSITORY = os.environ["GITHUB_REPOSITORY"]  # auto-provided by Actions
 
 STATE_FILE = "state.json"
-OTP_WAIT_TIMEOUT_SECONDS = 1800  # nudge the user if no reply after 30 min
+
+# States: "active", "waiting_for_login_command", "waiting_for_otp"
+
+# After the user sends "login" (or after they send an OTP), actively
+# watch Telegram for a little while in the same run, since they'll
+# typically reply within a minute or two.
+ACTIVE_POLL_SECONDS = 150
+ACTIVE_POLL_INTERVAL_SECONDS = 15
 
 HEADERS_COMMON = {
     "Accept": "application/json, text/plain, */*",
@@ -60,7 +70,7 @@ def load_state():
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE) as f:
             return json.load(f)
-    return {"waiting_for_otp": False, "otp_requested_at": None, "last_update_id": 0}
+    return {"status": "active", "last_update_id": 0}
 
 
 def save_state(state):
@@ -97,7 +107,6 @@ def get_telegram_replies(since_update_id: int):
 
 
 def update_github_secret(secret_name: str, secret_value: str) -> bool:
-    """Encrypts and writes a repo secret using the GitHub REST API."""
     headers = {"Authorization": f"Bearer {GH_PAT}", "Accept": "application/vnd.github+json"}
 
     key_resp = requests.get(
@@ -140,7 +149,6 @@ def check_availability(token: str):
 
 
 def trigger_login() -> bool:
-    """Sends phone+password, which makes BWSSB fire a real OTP to the phone."""
     payload = {"userId": PHONE_NUMBER, "password": PASSWORD}
     try:
         resp = requests.post(LOGIN_URL, headers=HEADERS_COMMON, json=payload, timeout=20, verify=False)
@@ -176,52 +184,58 @@ def looks_like_otp(text: str) -> bool:
     return text.isdigit() and 4 <= len(text) <= 8
 
 
-def handle_waiting_for_otp(state: dict) -> None:
-    updates = get_telegram_replies(state.get("last_update_id", 0))
-    otp_code = None
-    max_update_id = state.get("last_update_id", 0)
+def looks_like_login_command(text: str) -> bool:
+    return "login" in text.strip().lower()
 
+
+def describe_availability(token: str) -> str:
+    """Runs one availability check and returns a human-readable status line."""
+    resp = check_availability(token)
+    if resp is None:
+        return "couldn't reach the site to check right now."
+    if resp.status_code != 200:
+        return f"logged in, but the availability check itself returned status {resp.status_code}."
+    try:
+        body = resp.json()
+    except ValueError:
+        return "logged in, but got an unreadable response checking availability."
+    data = body.get("data") or []
+    if data:
+        return f"tankers ARE available right now! Details: {data}"
+    return "checked -- no tanker capacities available right now."
+
+
+def find_matching_reply(since_update_id: int, matcher):
+    """Scans Telegram updates for one matching the given predicate.
+    Returns (matched_text_or_None, new_max_update_id)."""
+    updates = get_telegram_replies(since_update_id)
+    matched = None
+    max_update_id = since_update_id
     for update in updates:
         max_update_id = max(max_update_id, update.get("update_id", 0))
         message = update.get("message", {})
         chat_id = str(message.get("chat", {}).get("id", ""))
         text = message.get("text", "")
-        if chat_id == str(TELEGRAM_CHAT_ID) and looks_like_otp(text):
-            otp_code = text.strip()
-
-    state["last_update_id"] = max_update_id
-
-    if otp_code:
-        new_token = verify_otp(otp_code)
-        if new_token:
-            if update_github_secret("AUTH_TOKEN", new_token):
-                send_telegram("Logged in successfully. Checker has resumed.")
-            else:
-                send_telegram(
-                    "Got a new token after your OTP, but failed to save it to "
-                    "GitHub secrets. Please check the Actions log."
-                )
-            state["waiting_for_otp"] = False
-            state["otp_requested_at"] = None
-        else:
-            send_telegram(
-                "That code didn't work for login. Please check the site and "
-                "reply with the correct OTP, or wait for a fresh one."
-            )
-    else:
-        requested_at = state.get("otp_requested_at")
-        if requested_at and (datetime.now(timezone.utc).timestamp() - requested_at) > OTP_WAIT_TIMEOUT_SECONDS:
-            send_telegram(
-                "Still waiting on the OTP from 30+ minutes ago. Reply with the "
-                "6-digit code when you can, or check if the SMS arrived."
-            )
-        print("Waiting for OTP reply, nothing to do this run.")
-
-    save_state(state)
-    git_commit_state()
+        if chat_id == str(TELEGRAM_CHAT_ID) and matcher(text):
+            matched = text.strip()
+    return matched, max_update_id
 
 
-def handle_normal_check(state: dict) -> None:
+def active_poll(state: dict, matcher, on_match) -> bool:
+    """Polls Telegram every ACTIVE_POLL_INTERVAL_SECONDS for up to
+    ACTIVE_POLL_SECONDS, calling on_match(text) the first time matcher
+    succeeds. Returns True if on_match returned True (i.e. handled)."""
+    elapsed = 0
+    while elapsed <= ACTIVE_POLL_SECONDS:
+        matched, state["last_update_id"] = find_matching_reply(state["last_update_id"], matcher)
+        if matched and on_match(matched):
+            return True
+        time.sleep(ACTIVE_POLL_INTERVAL_SECONDS)
+        elapsed += ACTIVE_POLL_INTERVAL_SECONDS
+    return False
+
+
+def handle_active(state: dict) -> None:
     resp = check_availability(AUTH_TOKEN)
 
     if resp is not None and resp.status_code == 200:
@@ -241,22 +255,14 @@ def handle_normal_check(state: dict) -> None:
         return
 
     if resp is not None and resp.status_code in (401, 403):
-        print("Token expired/invalid. Triggering login + OTP.")
-        if trigger_login():
-            state["waiting_for_otp"] = True
-            state["otp_requested_at"] = datetime.now(timezone.utc).timestamp()
-            save_state(state)
-            git_commit_state()
-            send_telegram(
-                "Your Kaveri on Wheels login expired. I've triggered a new "
-                "login -- an OTP should be on its way to your phone. Reply "
-                "here with just the 6-digit code when you get it."
-            )
-        else:
-            send_telegram(
-                "Your login expired and the automatic re-login attempt "
-                "failed. You may need to refresh the token manually this time."
-            )
+        print("Token expired/invalid. Notifying user, no auto-retry.")
+        state["status"] = "waiting_for_login_command"
+        save_state(state)
+        git_commit_state()
+        send_telegram(
+            "Session expired. Reply 'login' whenever you're ready to "
+            "continue checking -- I won't retry on my own until you do."
+        )
         return
 
     if resp is not None:
@@ -265,12 +271,106 @@ def handle_normal_check(state: dict) -> None:
         print("Availability check failed (network error).")
 
 
+def handle_waiting_for_login_command(state: dict) -> None:
+    matched, state["last_update_id"] = find_matching_reply(state["last_update_id"], looks_like_login_command)
+
+    if not matched:
+        print("Still waiting for the user to send 'login'. Nothing to do.")
+        save_state(state)
+        git_commit_state()
+        return
+
+    print("Login command received. Triggering OTP.")
+    if not trigger_login():
+        send_telegram("You said login, but the request to trigger an OTP failed. Please try again.")
+        save_state(state)
+        git_commit_state()
+        return
+
+    state["status"] = "waiting_for_otp"
+    state["otp_requested_at"] = datetime.now(timezone.utc).timestamp()
+    save_state(state)
+    git_commit_state()
+    send_telegram("OTP sent to your phone. Reply here with the 6-digit code as soon as you get it.")
+
+    # Actively watch for the OTP reply for a couple of minutes right now,
+    # since the user will likely have it within moments of this message.
+    def on_otp(code: str) -> bool:
+        new_token = verify_otp(code)
+        if new_token:
+            if update_github_secret("AUTH_TOKEN", new_token):
+                status_line = describe_availability(new_token)
+                send_telegram(f"Logged in successfully. {status_line}")
+            else:
+                send_telegram(
+                    "Got a new token after your OTP, but failed to save it "
+                    "to GitHub secrets. Please check the Actions log."
+                )
+            state["status"] = "active"
+            state.pop("otp_requested_at", None)
+            return True
+        else:
+            send_telegram(
+                "That code didn't work (wrong or expired). Reply 'login' "
+                "again whenever you're ready for a fresh one -- I won't "
+                "auto-retry."
+            )
+            state["status"] = "waiting_for_login_command"
+            state.pop("otp_requested_at", None)
+            return True  # handled (even though it failed) -- stop polling
+
+    handled = active_poll(state, looks_like_otp, on_otp)
+    save_state(state)
+    git_commit_state()
+    if not handled:
+        print("No OTP reply arrived during the active polling window.")
+
+
+def handle_waiting_for_otp(state: dict) -> None:
+    # We got here because a previous run triggered the OTP but didn't see
+    # a reply within its active-polling window. Just check once more; if
+    # nothing's there, wait for the next scheduled run (no auto re-fire).
+    def on_otp(code: str) -> bool:
+        new_token = verify_otp(code)
+        if new_token:
+            if update_github_secret("AUTH_TOKEN", new_token):
+                status_line = describe_availability(new_token)
+                send_telegram(f"Logged in successfully. {status_line}")
+            else:
+                send_telegram(
+                    "Got a new token after your OTP, but failed to save it "
+                    "to GitHub secrets. Please check the Actions log."
+                )
+            state["status"] = "active"
+            state.pop("otp_requested_at", None)
+            return True
+        else:
+            send_telegram(
+                "That code didn't work (wrong or expired). Reply 'login' "
+                "again whenever you're ready for a fresh one -- I won't "
+                "auto-retry."
+            )
+            state["status"] = "waiting_for_login_command"
+            state.pop("otp_requested_at", None)
+            return True
+
+    handled = active_poll(state, looks_like_otp, on_otp)
+    save_state(state)
+    git_commit_state()
+    if not handled:
+        print("Still no OTP reply. Will check again next run.")
+
+
 def main():
     state = load_state()
-    if state.get("waiting_for_otp"):
+    status = state.get("status", "active")
+
+    if status == "waiting_for_login_command":
+        handle_waiting_for_login_command(state)
+    elif status == "waiting_for_otp":
         handle_waiting_for_otp(state)
     else:
-        handle_normal_check(state)
+        handle_active(state)
 
 
 if __name__ == "__main__":
