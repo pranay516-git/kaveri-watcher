@@ -1,20 +1,26 @@
 """
-Kaveri on Wheels tanker-availability watcher, with user-controlled re-login.
+Kaveri on Wheels tanker-availability watcher.
 
-Normal run: checks the available-capacities API. If tankers are available,
-sends a Telegram alert.
+Commands (send any time on Telegram, regardless of current state):
+  "start monitor" -> resumes background checking.
+  "stop monitor"  -> pauses everything. No site calls happen at all while
+                      stopped; the only thing checked for is "start monitor".
+                      A "login" attempt while stopped gets a message telling
+                      you to start monitoring first.
+  "login"         -> (only works while monitoring is on) triggers a fresh
+                      OTP immediately. Reply with the 6-digit code when you
+                      get it and it verifies, saves the new token, and
+                      reports current status.
+  "status"        -> live availability check right now, reported back.
+  "report"        -> the full logged history of open/close timestamps.
 
-If the login token has expired: the script does NOT auto-retry anything.
-It sends one Telegram message saying the session expired and waits. The
-user replies with the word "login" whenever it's convenient for them --
-only then does the script trigger a fresh OTP. The user then replies with
-the OTP digits, and the script verifies it, saves the new token, and
-immediately reports the current booking status. If the OTP fails, the
-script says so and goes back to waiting for another "login" command --
-it never fires a new OTP by itself.
+Automatic "slots are open" alerts only fire during the dense checking
+window (00:00-08:30 IST), and are throttled to at most once every 30
+minutes while it stays open. Outside that window, changes are still
+logged quietly in the background but never pushed -- only "status" or
+"report" will tell you about them.
 
-State (what stage we're in, and which Telegram messages we've already
-processed) is kept in state.json, committed back to the repo between runs.
+State and the transitions log are committed back to the repo between runs.
 """
 
 import json
@@ -41,15 +47,14 @@ AUTH_TOKEN = os.environ.get("AUTH_TOKEN", "")
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 GH_PAT = os.environ["GH_PAT"]
-GITHUB_REPOSITORY = os.environ["GITHUB_REPOSITORY"]  # auto-provided by Actions
+GITHUB_REPOSITORY = os.environ["GITHUB_REPOSITORY"]
 
 STATE_FILE = "state.json"
+TRANSITIONS_FILE = "transitions_log.jsonl"
+IST = timezone(timedelta(hours=5, minutes=30))
+DENSE_WINDOW_END_MINUTES = 8 * 60 + 30  # 8:30 AM IST
+ALERT_THROTTLE_SECONDS = 1800  # 30 minutes
 
-# States: "active", "waiting_for_login_command", "waiting_for_otp"
-
-# After the user sends "login" (or after they send an OTP), actively
-# watch Telegram for a little while in the same run, since they'll
-# typically reply within a minute or two.
 ACTIVE_POLL_SECONDS = 150
 ACTIVE_POLL_INTERVAL_SECONDS = 15
 
@@ -66,11 +71,24 @@ HEADERS_COMMON = {
 }
 
 
+def default_state():
+    return {
+        "monitoring": True,
+        "status": "active",
+        "last_update_id": 0,
+        "last_known_availability": None,
+        "last_alert_sent_at": None,
+    }
+
+
 def load_state():
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE) as f:
-            return json.load(f)
-    return {"status": "active", "last_update_id": 0}
+            loaded = json.load(f)
+        merged = default_state()
+        merged.update(loaded)
+        return merged
+    return default_state()
 
 
 def save_state(state):
@@ -81,7 +99,9 @@ def save_state(state):
 def git_commit_state():
     subprocess.run(["git", "config", "user.email", "actions@github.com"], check=False)
     subprocess.run(["git", "config", "user.name", "kaveri-watcher-bot"], check=False)
-    subprocess.run(["git", "add", STATE_FILE], check=False)
+    files_to_add = [f for f in (STATE_FILE, TRANSITIONS_FILE) if os.path.exists(f)]
+    if files_to_add:
+        subprocess.run(["git", "add"] + files_to_add, check=False)
     result = subprocess.run(["git", "commit", "-m", "Update watcher state [skip ci]"], check=False)
     if result.returncode == 0:
         subprocess.run(["git", "push"], check=False)
@@ -184,30 +204,80 @@ def looks_like_otp(text: str) -> bool:
     return text.isdigit() and 4 <= len(text) <= 8
 
 
-def looks_like_login_command(text: str) -> bool:
-    return "login" in text.strip().lower()
+def looks_like(word):
+    def matcher(text: str) -> bool:
+        return text.strip().lower() == word
+    return matcher
+
+
+looks_like_login_command = looks_like("login")
+looks_like_status_command = looks_like("status")
+looks_like_report_command = looks_like("report")
+
+
+def looks_like_stop_command(text: str) -> bool:
+    return text.strip().lower() in {"stop monitor", "stop monitoring", "stop"}
+
+
+def looks_like_start_command(text: str) -> bool:
+    return text.strip().lower() in {"start monitor", "start monitoring", "start"}
+
+
+def in_dense_window(dt_utc: datetime) -> bool:
+    dt_ist = dt_utc.astimezone(IST)
+    minutes = dt_ist.hour * 60 + dt_ist.minute
+    return minutes < DENSE_WINDOW_END_MINUTES
+
+
+def log_transition(new_status: str) -> None:
+    entry = {"ts": datetime.now(timezone.utc).isoformat(), "status": new_status}
+    with open(TRANSITIONS_FILE, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def generate_report() -> str:
+    if not os.path.exists(TRANSITIONS_FILE):
+        return "No availability changes logged yet -- nothing to report."
+
+    entries = []
+    with open(TRANSITIONS_FILE) as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                entries.append(json.loads(line))
+
+    if not entries:
+        return "No availability changes logged yet -- nothing to report."
+
+    lines = [f"Availability pattern log ({len(entries)} changes recorded):", ""]
+    for entry in entries[-80:]:
+        dt_utc = datetime.fromisoformat(entry["ts"])
+        dt_ist = dt_utc.astimezone(IST)
+        label = "OPENED" if entry["status"] == "available" else "closed"
+        lines.append(f"{dt_ist.strftime('%a %d %b, %I:%M %p')} IST - {label}")
+
+    return "\n".join(lines)
 
 
 def describe_availability(token: str) -> str:
-    """Runs one availability check and returns a human-readable status line."""
     resp = check_availability(token)
     if resp is None:
         return "couldn't reach the site to check right now."
+    if resp.status_code in (401, 403):
+        return "session is expired. Reply 'login' whenever you're ready."
     if resp.status_code != 200:
-        return f"logged in, but the availability check itself returned status {resp.status_code}."
+        return f"got an unexpected status ({resp.status_code}) checking availability."
     try:
         body = resp.json()
     except ValueError:
-        return "logged in, but got an unreadable response checking availability."
+        return "got an unreadable response checking availability."
     data = body.get("data") or []
     if data:
         return f"tankers ARE available right now! Details: {data}"
-    return "checked -- no tanker capacities available right now."
+    return "no tanker capacities available right now."
 
 
 def find_matching_reply(since_update_id: int, matcher):
-    """Scans Telegram updates for one matching the given predicate.
-    Returns (matched_text_or_None, new_max_update_id)."""
     updates = get_telegram_replies(since_update_id)
     matched = None
     max_update_id = since_update_id
@@ -222,9 +292,6 @@ def find_matching_reply(since_update_id: int, matcher):
 
 
 def active_poll(state: dict, matcher, on_match) -> bool:
-    """Polls Telegram every ACTIVE_POLL_INTERVAL_SECONDS for up to
-    ACTIVE_POLL_SECONDS, calling on_match(text) the first time matcher
-    succeeds. Returns True if on_match returned True (i.e. handled)."""
     elapsed = 0
     while elapsed <= ACTIVE_POLL_SECONDS:
         matched, state["last_update_id"] = find_matching_reply(state["last_update_id"], matcher)
@@ -233,6 +300,66 @@ def active_poll(state: dict, matcher, on_match) -> bool:
         time.sleep(ACTIVE_POLL_INTERVAL_SECONDS)
         elapsed += ACTIVE_POLL_INTERVAL_SECONDS
     return False
+
+
+def handle_stop_command(state: dict) -> bool:
+    matched, new_id = find_matching_reply(state.get("last_update_id", 0), looks_like_stop_command)
+    if not matched:
+        return False
+    state["last_update_id"] = new_id
+    state["monitoring"] = False
+    send_telegram(
+        "Monitoring stopped. I won't check the site or process logins "
+        "until you send 'start monitor'. ('status' and 'report' still work.)"
+    )
+    save_state(state)
+    git_commit_state()
+    return True
+
+
+def handle_start_command(state: dict) -> bool:
+    matched, new_id = find_matching_reply(state.get("last_update_id", 0), looks_like_start_command)
+    if not matched:
+        return False
+    state["last_update_id"] = new_id
+    state["monitoring"] = True
+    send_telegram("Monitoring started. Checking now...")
+    save_state(state)
+    git_commit_state()
+    return True
+
+
+def handle_report_command(state: dict) -> bool:
+    matched, new_id = find_matching_reply(state.get("last_update_id", 0), looks_like_report_command)
+    if not matched:
+        return False
+    state["last_update_id"] = new_id
+    send_telegram(generate_report())
+    save_state(state)
+    git_commit_state()
+    return True
+
+
+def handle_status_command(state: dict) -> bool:
+    matched, new_id = find_matching_reply(state.get("last_update_id", 0), looks_like_status_command)
+    if not matched:
+        return False
+    state["last_update_id"] = new_id
+    send_telegram(f"Status check: {describe_availability(AUTH_TOKEN)}")
+    save_state(state)
+    git_commit_state()
+    return True
+
+
+def handle_login_blocked_while_stopped(state: dict) -> None:
+    matched, new_id = find_matching_reply(state.get("last_update_id", 0), looks_like_login_command)
+    if matched:
+        state["last_update_id"] = new_id
+        send_telegram("Monitoring is stopped. Reply 'start monitor' first, then 'login'.")
+        save_state(state)
+        git_commit_state()
+    else:
+        print("Monitoring is stopped. Nothing to do.")
 
 
 def handle_active(state: dict) -> None:
@@ -244,14 +371,40 @@ def handle_active(state: dict) -> None:
         except ValueError:
             body = {}
         data = body.get("data") or []
-        if data:
+        currently_available = bool(data)
+        new_status = "available" if currently_available else "unavailable"
+        last_status = state.get("last_known_availability")
+        just_opened = last_status is not None and new_status == "available" and last_status != "available"
+        changed = False
+
+        if last_status is not None and new_status != last_status:
+            log_transition(new_status)
+        if new_status != last_status:
+            state["last_known_availability"] = new_status
+            changed = True
+
+        now = datetime.now(timezone.utc)
+        dense = in_dense_window(now)
+        should_alert = False
+        if currently_available and dense:
+            last_alert_at = state.get("last_alert_sent_at")
+            if just_opened or not last_alert_at or (now.timestamp() - last_alert_at) >= ALERT_THROTTLE_SECONDS:
+                should_alert = True
+
+        if should_alert:
             send_telegram(
                 "\U0001f6b0 Tanker slots are OPEN on Kaveri on Wheels right now! "
                 f"Go book: https://kaverionwheels.bwssb.gov.in/#/create-order\n\nDetails: {data}"
             )
+            state["last_alert_sent_at"] = now.timestamp()
+            changed = True
             print("ALERT SENT: slots available.")
         else:
-            print("No slots available right now. Nothing to do.")
+            print(f"No alert this run (available={currently_available}, dense_window={dense}).")
+
+        if changed:
+            save_state(state)
+            git_commit_state()
         return
 
     if resp is not None and resp.status_code in (401, 403):
@@ -261,7 +414,8 @@ def handle_active(state: dict) -> None:
         git_commit_state()
         send_telegram(
             "Session expired. Reply 'login' whenever you're ready to "
-            "continue checking -- I won't retry on my own until you do."
+            "continue checking -- I won't retry on my own until you do. "
+            "(You can also send 'status' or 'report' any time.)"
         )
         return
 
@@ -288,38 +442,11 @@ def handle_waiting_for_login_command(state: dict) -> None:
         return
 
     state["status"] = "waiting_for_otp"
-    state["otp_requested_at"] = datetime.now(timezone.utc).timestamp()
     save_state(state)
     git_commit_state()
     send_telegram("OTP sent to your phone. Reply here with the 6-digit code as soon as you get it.")
 
-    # Actively watch for the OTP reply for a couple of minutes right now,
-    # since the user will likely have it within moments of this message.
-    def on_otp(code: str) -> bool:
-        new_token = verify_otp(code)
-        if new_token:
-            if update_github_secret("AUTH_TOKEN", new_token):
-                status_line = describe_availability(new_token)
-                send_telegram(f"Logged in successfully. {status_line}")
-            else:
-                send_telegram(
-                    "Got a new token after your OTP, but failed to save it "
-                    "to GitHub secrets. Please check the Actions log."
-                )
-            state["status"] = "active"
-            state.pop("otp_requested_at", None)
-            return True
-        else:
-            send_telegram(
-                "That code didn't work (wrong or expired). Reply 'login' "
-                "again whenever you're ready for a fresh one -- I won't "
-                "auto-retry."
-            )
-            state["status"] = "waiting_for_login_command"
-            state.pop("otp_requested_at", None)
-            return True  # handled (even though it failed) -- stop polling
-
-    handled = active_poll(state, looks_like_otp, on_otp)
+    handled = active_poll(state, looks_like_otp, lambda code: _try_otp(code, state))
     save_state(state)
     git_commit_state()
     if not handled:
@@ -327,44 +454,51 @@ def handle_waiting_for_login_command(state: dict) -> None:
 
 
 def handle_waiting_for_otp(state: dict) -> None:
-    # We got here because a previous run triggered the OTP but didn't see
-    # a reply within its active-polling window. Just check once more; if
-    # nothing's there, wait for the next scheduled run (no auto re-fire).
-    def on_otp(code: str) -> bool:
-        new_token = verify_otp(code)
-        if new_token:
-            if update_github_secret("AUTH_TOKEN", new_token):
-                status_line = describe_availability(new_token)
-                send_telegram(f"Logged in successfully. {status_line}")
-            else:
-                send_telegram(
-                    "Got a new token after your OTP, but failed to save it "
-                    "to GitHub secrets. Please check the Actions log."
-                )
-            state["status"] = "active"
-            state.pop("otp_requested_at", None)
-            return True
-        else:
-            send_telegram(
-                "That code didn't work (wrong or expired). Reply 'login' "
-                "again whenever you're ready for a fresh one -- I won't "
-                "auto-retry."
-            )
-            state["status"] = "waiting_for_login_command"
-            state.pop("otp_requested_at", None)
-            return True
-
-    handled = active_poll(state, looks_like_otp, on_otp)
+    handled = active_poll(state, looks_like_otp, lambda code: _try_otp(code, state))
     save_state(state)
     git_commit_state()
     if not handled:
         print("Still no OTP reply. Will check again next run.")
 
 
+def _try_otp(code: str, state: dict) -> bool:
+    new_token = verify_otp(code)
+    if new_token:
+        if update_github_secret("AUTH_TOKEN", new_token):
+            status_line = describe_availability(new_token)
+            send_telegram(f"Logged in successfully. Status: {status_line}")
+        else:
+            send_telegram(
+                "Got a new token after your OTP, but failed to save it to "
+                "GitHub secrets. Please check the Actions log."
+            )
+        state["status"] = "active"
+    else:
+        send_telegram(
+            "That code didn't work (wrong or expired). Reply 'login' again "
+            "whenever you're ready for a fresh one -- I won't auto-retry."
+        )
+        state["status"] = "waiting_for_login_command"
+    return True
+
+
 def main():
     state = load_state()
-    status = state.get("status", "active")
 
+    if handle_stop_command(state):
+        return
+    handle_start_command(state)  # doesn't return early -- continues processing this run
+
+    if handle_report_command(state):
+        pass
+    if handle_status_command(state):
+        return
+
+    if not state.get("monitoring", True):
+        handle_login_blocked_while_stopped(state)
+        return
+
+    status = state.get("status", "active")
     if status == "waiting_for_login_command":
         handle_waiting_for_login_command(state)
     elif status == "waiting_for_otp":
